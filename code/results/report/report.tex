@@ -1,0 +1,510 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\graphicspath{{figures/}}
+
+\title{\textbf{The role of experience replay and target network in stabilizing the DQN}\\[2pt]
+\large An ablation study on a navigation environment (Petri dish)}
+\author{Ettore Oteri\\\small Reinforcement Learning, AY 2025--26\\
+\small Project ID: \texttt{VFA-3} (reinterpreted)}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Combining Q-learning with a neural approximator introduces two well-known instabilities:
+\emph{correlated updates} and the \emph{moving target}. The \emph{Deep Q-Network}
+(DQN) addresses them with two devices --- \emph{experience replay} and the \emph{target
+network} --- and this work empirically isolates the contribution of each with a
+$2\times2$ ablation, run on the course environment \texttt{RealisticMicrobeEnv} (a microbe
+with inertia in a smooth toxin field). We then introduce an original non-stationary
+variant, \texttt{BloomingMicrobeEnv}, in which halfway through every episode an
+\emph{unobserved} toxin source \emph{blooms}: a within-episode distribution shift that
+stresses exactly the target-stabilization mechanisms.
+With the \emph{controlled} ablation (matched batch, reuse, and number of updates, so as to
+isolate decorrelation alone) and $8$ seeds, a more precise picture emerges than the usual
+``both are needed''. \textbf{Experience replay determines success}: removing it makes the
+success rate collapse from $7$--$8/8$ to $0$--$1/8$. \textbf{The target network governs
+optimality and boundedness of the values, not base success}: without it, the agent still
+solves ($8/8$) but with a sub-optimal policy ($+44$ vs $+70$) and values that diverge by six
+orders of magnitude --- \emph{value} divergence and \emph{policy} failure are
+separable. With the bloom calibrated to genuinely perturb the trajectory, Full DQN
+remains robust ($8/8$).
+\end{abstract}
+
+\section{Introduction}
+
+The project draws on the \texttt{VFA-3} track (\emph{The Traffic Controller}),
+whose scientific goal is a systematic ablation study of the DQN: isolating the
+role of experience replay and of the target network and connecting the observed
+instabilities to their theoretical causes. We kept
+the scientific goal unchanged but replaced the environment: instead of building a
+traffic simulator from scratch, we run the same ablation on an environment already
+provided in the course \texttt{rlc} codebase, the microbe in a Petri dish. The
+\emph{challenging variant} of the track --- a sudden, \emph{unsignalled} event that the
+agent must recognize from patterns --- is rendered as an unobserved toxin bloom halfway
+through the episode.
+
+The guiding question is classic and central to the course: \emph{why} neural
+Q-learning is unstable and \emph{how} the DQN's two devices stabilize it. The
+answer is not a mere empirical observation: every configuration fails (or
+succeeds) for a precise theoretical reason, and the study is built to make it visible.
+
+\paragraph{Contributions.}
+\begin{enumerate}[noitemsep,topsep=2pt]
+  \item A \emph{controlled} $2\times2$ ablation: the ``no replay'' condition
+        samples the most recent \emph{consecutive} transitions while matching batch, reuse,
+        and number of updates, so as to isolate \emph{correlation} alone (not the minibatch
+        size). An $8$-seed protocol with robust metrics (success rate,
+        median, IQR).
+  \item A two-signal diagnostic (weight norm and Q-value spread) that
+        separates \emph{value divergence} (No target net) from \emph{convergence to a
+        wrong fixed point} (No replay), and shows that the former does not imply
+        policy failure.
+  \item An original non-stationary variant (\texttt{BloomingMicrobeEnv}), in which
+        halfway through the episode an unobserved toxin source appears, to test the
+        robustness of the policy to a within-episode distribution shift.
+\end{enumerate}
+
+\section{Theoretical background}
+\label{sec:bg}
+We use the notation of the course notes (N.~Cesa-Bianchi, after Mannor--Mansour--Tamar).
+The optimal policy satisfies the Bellman equation for the action-value function
+\begin{equation}
+Q^*(s,a)=r(s,a)+\gamma\,\mathbb{E}\big[\textstyle\max_{a'}Q^*(s',a')\mid s,a\big],\qquad
+\pi^*(s)\in\arg\max_a Q^*(s,a).
+\label{eq:bellmanQ}
+\end{equation}
+Without the model the expectation is estimated from a single sample and, to control its
+variance, one takes a gradient-descent step on the squared loss with a frozen target,
+obtaining \textbf{Q-learning}
+\begin{equation}
+Q_{t+1}(s_t,a_t)=Q_t(s_t,a_t)+\eta_t\,\Delta_t,\qquad
+\Delta_t=r_t+\gamma\textstyle\max_a Q_t(s_{t+1},a)-Q_t(s_t,a_t).
+\label{eq:qlearn}
+\end{equation}
+In the tabular case this converges to $Q^*$ under known stochastic-approximation
+conditions; two are of interest to us: \emph{(ii)} the noise of the updates is zero-mean,
+which requires \emph{decorrelated} samples; \emph{(iv)} the bootstrap target is a
+\emph{fixed} $\gamma$-contractive operator.
+
+When $\mathcal{S}$ is large one parametrizes $Q_\theta$ with a network and iterates the
+same loss with a fixed target $y=r+\gamma\max_{a'}Q_{\theta^-}(s',a')$
+(\emph{semi-gradient} update, $\theta^-$ = weight copy used for the target)
+\begin{equation}
+\theta\leftarrow\theta+\eta\big[\,y-Q_\theta(s,a)\big]\,\nabla_\theta Q_\theta(s,a).
+\label{eq:semigrad}
+\end{equation}
+With the network the two conditions break, and they show up as the two practical problems
+this study investigates: \textbf{correlated updates} (consecutive samples violate
+\emph{(ii)}) and the \textbf{moving target} (a target that shifts at every step is no longer
+the fixed operator \emph{(iv)}). Together with bootstrapping, function approximation, and
+off-policy training, these fall under what Sutton \& Barto call the \emph{deadly
+triad}, the coexistence of factors that can make learning diverge. The DQN's two devices
+address exactly the two problems: \textbf{experience replay} samples a
+\emph{uniform} minibatch from a buffer (it decorrelates the updates $\to$\,\emph{(ii)}); the
+\textbf{target network} freezes $\theta^-$ and syncs it every $C$ steps (fixed target
+$\to$\,\emph{(iv)}). They do not eliminate them in theory: they \emph{manage} them. The study isolates the
+contribution of each.
+
+\section{Environment and MDP formulation}
+\label{sec:env}
+
+\subsection{The static environment}
+We reuse \texttt{RealisticMicrobeEnv} (the DQN showcase of Lecture~5), a microbe
+in a $12\times6$-unit Petri dish, modelled as follows:
+\begin{description}[leftmargin=1.3em,itemsep=1pt]
+  \item[State] $s=(x,y,v_x,v_y)\in\mathbb{R}^4$: position \emph{and} velocity. The
+    observations are rescaled to $[0,1]^4$ (\texttt{NormalizeObs}).
+  \item[Actions] $\mathcal{A}=\{\text{up},\text{down},\text{left},\text{right}\}$,
+    interpreted as thrust directions $\mathbf{u}_a$.
+  \item[Dynamics] inertial with viscous friction:
+    $\mathbf{v}_{t+1}=(1-\rho)\,\mathbf{v}_t+\kappa\,\mathbf{u}_a$,\;
+    $\mathbf{x}_{t+1}=\mathbf{x}_t+\mathbf{v}_{t+1}$, with friction $\rho=0.2$ and thrust
+    $\kappa=0.25$ (terminal velocity $\kappa/\rho=1.25$). The right action depends
+    \emph{jointly} on position and velocity.
+  \item[Reward] $\;r_t=\underbrace{-1}_{\text{metabolic cost}}-\;\lambda\,c(x,y)\;+\;B\,\mathbb{1}[\text{goal}]$,
+    with toxin penalty $\lambda=8$ and terminal bonus $B=100$.
+  \item[Toxin] smooth field $c(x,y)=\min\!\big(1,\textstyle\sum_i
+    e^{-\lVert(x,y)-\mathbf{m}_i\rVert^2/2\sigma^2}\big)$, a sum of Gaussian sources
+    ($\sigma=1.1$). No teleports, no death: the agent \emph{feels a gradient} and
+    learns to slip between the sources.
+\end{description}
+The episode ends upon reaching the goal (disc of radius $0.6$); the training
+harness imposes a cap of $150$ steps.
+
+Three choices make the environment a clean showcase for the DQN: the 4D state
+(position $+$ velocity) genuinely couples the coordinates; the smooth toxin field
+makes the task one of \emph{fine control}; the terminal bonus $B=100$ is optimal but
+\emph{sparse}, and it is this sparsity that makes experience replay decisive
+(Sec.~\ref{sec:discussion}). The normalization of the observations to $[0,1]^4$ is
+purely numerical and does not alter the MDP.
+
+\subsection{The original twist: the non-stationary bloom}
+\texttt{BloomingMicrobeEnv} extends the environment with a \emph{within-episode
+distribution shift}: for the first $\tau=12$ steps of \emph{every} episode the toxin
+field is the baseline one; at step $\tau$ a new Gaussian source \emph{blooms},
+typically right across the start--goal route (Fig.~\ref{fig:env}). Crucially, the
+bloom does \emph{not} appear in the observation --- no flag --- exactly like
+the ``hidden event'' of the \texttt{VFA-3} track. The agent cannot condition
+on the event: it must learn a robust policy, and its value estimator --- which
+bootstraps from a moving target --- is put under pressure precisely when the
+reward landscape jumps.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.78\textwidth]{env_bloom.png}
+\caption{\texttt{BloomingMicrobeEnv}. Light square = start, green disc = goal,
+dot = microbe, purple = toxin concentration. On the left the baseline field; on the
+right, after the bloom, a new source creates a toxic barrier on the direct
+route. The bloom does not enter the agent's observation.}
+\label{fig:env}
+\end{figure}
+
+\section{Method: the \texorpdfstring{$2\times2$}{2x2} ablation}
+\label{sec:method}
+
+The agent is the course \texttt{DQNAgent}: a fully connected network with two
+hidden layers of 64 units (ReLU) that maps the state directly to the vector of
+action values; Adam optimizer ($\eta=10^{-3}$), $\gamma=0.99$,
+$\varepsilon$-greedy exploration decaying from $1.0$ to $0.05$ (factor $0.995$), buffer of
+$5\times10^4$, minibatch $64$, target synchronization every $500$ steps.
+
+The ablation enables or disables the two mechanisms via two boolean switches (one
+for replay, one for the target network); everything else is identical. \emph{Key
+point:} a naive ``no replay'' learns from the single last transition (minibatch $1$),
+but changes \emph{three} things at once relative to Full DQN (decorrelation, batch
+size, reuse). To isolate correlation alone, our ``no replay'' condition
+samples the most recent $64$ \emph{consecutive} transitions: same batch, reuse, and number of
+updates --- the only change is that the samples are \emph{correlated} rather than uniform.
+This addresses exactly the object of \texttt{VFA-3} (``correlated updates'') without
+confounding it with the variance of a small batch. When \texttt{use\_target\_net} is false,
+the target in~\eqref{eq:semigrad} uses the online network.
+
+\begin{table}[htbp]
+\centering
+\caption{The four ablation cells and the pathology each isolates.}
+\label{tab:configs}
+\begin{tabular}{lccl}
+\toprule
+Configuration & replay & target net & Isolated pathology\\
+\midrule
+\textbf{Full DQN}      & \checkmark & \checkmark & --- (the textbook agent)\\
+\textbf{No target net} & \checkmark & ---        & moving target\\
+\textbf{No replay}     & ---        & \checkmark & correlated updates\\
+\textbf{Vanilla NN-Q}  & ---        & ---        & both\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Tab.~\ref{tab:hyper} summarizes the hyperparameters, identical across all configurations.
+
+\begin{table}[htbp]
+\centering
+\caption{Hyperparameters, shared by all configurations.}
+\label{tab:hyper}
+\small
+\begin{tabular}{llll}
+\toprule
+Parameter & Value & Parameter & Value\\
+\midrule
+network architecture & MLP $4\!-\!64\!-\!64\!-\!4$ & buffer (capacity)        & $5\times10^4$\\
+activation           & ReLU                       & minibatch                & $64$\\
+optimizer            & Adam ($\eta=10^{-3}$)      & buffer warm-up           & $10^3$\\
+discount $\gamma$    & $0.99$                     & target sync $C$          & $500$ steps\\
+$\varepsilon$        & $1.0\to0.05$ ($\times0.995$) & steps/episode cap      & $150$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Experimental protocol}
+\label{sec:protocol}
+We follow the rigorous protocol required by the course:
+\begin{itemize}[noitemsep,topsep=2pt]
+  \item \textbf{8 independent seeds} per configuration (the same seeds across
+        configurations, for a matched comparison).
+  \item \textbf{500 training episodes} per seed, cap of \textbf{150 steps}/episode.
+  \item \textbf{Greedy evaluation} every 25 episodes. The environment is deterministic with
+        a fixed start, so a single greedy rollout is exact: the spread of
+        interest is \emph{across seeds}, not across evaluation episodes.
+  \item \textbf{Robust metrics.} The across-seed distribution is \emph{bimodal} (some
+        seeds solve, others collapse): a single outlier would dominate the mean and
+        standard deviation. We therefore report the \emph{success rate}
+        (fraction of seeds that reach the goal) and the \emph{median} with
+        \emph{interquartile} (IQR) band, not mean $\pm$ std.
+  \item \textbf{Stability diagnostics}: the weight norm $\lVert\theta\rVert$ at every
+        step (signature of divergence) and the \emph{spread} (std) of the greedy value
+        $\max_a Q(s,a)$ over a fixed grid of states --- near zero when the value
+        function is degenerate (flat), i.e. when the method fails \emph{without}
+        learning rather than diverging.
+\end{itemize}
+The bloom is fixed at step $\tau=12$, \emph{below} the length of the
+converged solution ($\sim\!20$--$30$ steps): this way the bloom genuinely perturbs the
+greedy trajectory instead of simply being ``out-run'' (a flaw of the
+previous version with $\tau=30$, in which the agent reached the goal before the
+bloom). The full computation (4 configs $\times$ 8 seeds $\times$ 2 environments) takes
+about one and a half hours on CPU.
+
+\paragraph{Two experimental choices and their reasons.}
+Two aspects of the setup are \emph{deliberate}, functional to the goal of isolating the
+mechanisms.
+\emph{Deterministic environment.} A deterministic environment with a fixed start removes the
+task variance, so that every difference between the configurations is attributable to the
+configurations and not to chance: the $8$ seeds isolate \emph{exactly} the variance of
+interest when comparing algorithms on a fixed task, that of
+optimization (network initialization and $\varepsilon$-greedy exploration), and it
+is this that generates the IQR bands. It is moreover precisely the absence of transition noise that
+makes the replay ablation \emph{clean}: the only correlation the buffer decorrelates
+is the temporal one of the states along the trajectory, not a transition
+stochasticity that would superimpose itself.
+\emph{Reward scale.} We use the rewards of the provided environment (bonus $+100$). The
+magnitude diagnostics ($\lVert\theta\rVert$, q-spread) must therefore be read in a
+\emph{comparative} and not absolute way, and that is how we interpret them: since Full DQN and No target
+net share \emph{exactly} the same rewards, the difference between their weight
+norms ($\sim\!55$ vs $\sim\!10^3$) is attributable to the \emph{sole} target network ---
+the only variable that changes between the two. The comparison controls for the reward scale by
+construction, and on this comparison our conclusions rest.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Base ablation (static environment)}
+Fig.~\ref{fig:static}(a) shows the learning curves and
+Tab.~\ref{tab:results} (``static'' columns) the final metrics. The picture that emerges is
+more \emph{nuanced} than a simple hierarchy, and it is the result of having cleanly
+isolated each variable:
+
+\begin{itemize}[noitemsep,topsep=2pt]
+  \item \textbf{Full DQN} solves ($7/8$, median $+70$) with a small and
+        flat weight norm ($\lVert\theta\rVert\!\approx\!55$) and well-scaled values (q-spread $15$).
+        One seed out of eight fails ($-176$): convergence is not guaranteed, but it is the
+        rule.
+  \item \textbf{No target net} \emph{solves all seeds} ($8/8$), but in a
+        \emph{sub-optimal} way (median $+44$, identical across all eight seeds, vs
+        $+70$) and with a blatant instability signature: the weight norm
+        \emph{explodes} to $\sim\!1000$ (Fig.~\ref{fig:static}(b)) and the spread of the
+        Q-values reaches $\sim\!3\times10^{6}$ --- six orders of magnitude above Full
+        DQN. This is the crucial point: the moving target makes the \emph{values diverge}, but
+        the greedy policy (the \emph{argmax}) \emph{survives} and still reaches the
+        goal, only by a worse route. The target network here serves \emph{optimality
+        and boundedness of the values}, not base success.
+  \item \textbf{No replay} does \emph{not} solve ($1/8$): with decorrelation removed --- and
+        \emph{only} that, at matched batch, reuse, and number of updates --- the network
+        converges to a \emph{wrong} fixed point. Note that the Q-values are \emph{not}
+        degenerate (q-spread $\sim\!10$, of the same order as Full DQN) and the weights
+        \emph{do not} diverge ($\sim\!36$): it is not a collapse to a constant
+        function, but a structured and \emph{incorrect} estimate, induced by the correlated updates.
+  \item \textbf{Vanilla NN-Q} fails ($0/8$): combining the two removals it does not learn
+        a useful policy.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}{0.47\textwidth}
+  \includegraphics[width=\linewidth]{static_eval.png}
+  \caption{Learning curves (greedy evaluation).}
+\end{subfigure}\hfill
+\begin{subfigure}{0.47\textwidth}
+  \includegraphics[width=\linewidth]{static_wnorm.png}
+  \caption{Weight norm $\lVert\theta\rVert$ (log scale).}
+\end{subfigure}
+\caption{\textbf{Static} environment. (a) Learning curves (median, IQR band over 8
+seeds). Full DQN converges to $\sim\!+70$, No target net to $+44$ (sub-optimal), the
+replay-free configs stay at the floor. (b) Weight norm: only No target net
+\emph{diverges}, by almost two orders of magnitude.}
+\label{fig:static}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Final robust metrics (8 seeds). ``Goal'' = fraction of seeds that reach
+the objective; ``median'' of the greedy return with $[\min,\max]$; $\max\lVert\theta\rVert$ =
+peak of the weight norm; ``q-spr'' = spread (std) of $\max_a Q$ over a grid of
+states (large = diverging values; $\sim\!10$ = well scaled).}
+\label{tab:results}
+\small
+\begin{tabular}{lcccc cccc}
+\toprule
+ & \multicolumn{4}{c}{\textbf{Static}} & \multicolumn{4}{c}{\textbf{Blooming}}\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+Config. & goal & median & $\max\lVert\theta\rVert$ & q-spr
+        & goal & median & $\max\lVert\theta\rVert$ & q-spr\\
+\midrule
+Full DQN      & $7/8$ & $+70$ & $55$   & $15$
+              & $8/8$ & $+71$ & $57$   & $16$\\
+No target net & $8/8$ & $+44$ & $995$  & $3{\times}10^6$
+              & $8/8$ & $+44$ & $1193$ & $4{\times}10^6$\\
+No replay     & $1/8$ & $-150$ & $36$  & $10$
+              & $0/8$ & $-150$ & $28$  & $11$\\
+Vanilla NN-Q  & $0/8$ & $-150$ & $211$ & $10$
+              & $0/8$ & $-152$ & $39$  & $18$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Non-stationary stress test (bloom)}
+We repeat the identical ablation with the bloom active at step $12$
+(Fig.~\ref{fig:blooming}, ``blooming'' columns of Tab.~\ref{tab:results}). Since the
+bloom now triggers \emph{while} the agent is still in transit (the solution requires
+$\sim\!20$--$30$ steps), this is a genuine robustness test, not an artifact in which
+the agent exits before the shift. \textbf{Full DQN is genuinely robust}: it solves
+\emph{all} $8$ seeds (median $+71$, tight interval $[+67,+76]$), even without
+observing the bloom --- it learns to detour around the barrier that appears at mid-path. \textbf{No target net} keeps solving
+($8/8$, $+44$) with the values diverging even more ($\max\lVert\theta\rVert\!\approx\!
+1193$, q-spread $\sim\!4\times10^6$). The \textbf{replay-free configurations fail}
+($0/8$): non-stationarity does not change the conclusion, it is replay that is missing.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}{0.47\textwidth}
+  \includegraphics[width=\linewidth]{blooming_eval.png}
+  \caption{Learning curves.}
+\end{subfigure}\hfill
+\begin{subfigure}{0.47\textwidth}
+  \includegraphics[width=\linewidth]{blooming_wnorm.png}
+  \caption{Weight norm (log scale).}
+\end{subfigure}
+\caption{\textbf{Blooming} environment (median, IQR band; 8 seeds). The hierarchy is
+preserved: Full DQN solves ($8/8$), No target net solves sub-optimally with diverging
+values, the replay-free configs fail.}
+\label{fig:blooming}
+\end{figure}
+
+For a fixed agent, non-stationarity costs Full DQN little: the final level is
+unchanged ($+71$ vs $+70$ static). Robustness is a \emph{learned} behaviour: since
+the bloom triggers at step $12$ while the agent is still at mid-path, it cannot
+``anticipate'' it but learns to \emph{detour} around the barrier when it appears.
+
+
+\subsection{Across-seed spread}
+Tab.~\ref{tab:perseed} shows the greedy returns of the individual seeds and clarifies
+\emph{why} median and success rate are more honest than mean$\pm$std. Two
+opposite \emph{bimodal} distributions: \emph{(i)} static Full DQN has seven seeds at
+$\sim\!+70$ and \emph{one} that fails ($-176$) --- the mean would be dragged down
+by the outlier, the median ($+70$) describes the typical behaviour; \emph{(ii)} static No
+replay is the mirror image: seven seeds at the floor ($\approx-150$) and
+\emph{one} lucky one that solves ($+71$) --- here the mean would be deceptively
+\emph{raised}, while the median ($-150$) and the success rate ($1/8$) correctly say
+``fails''. No target net, by contrast, converges
+\emph{deterministically} to the same $+44$ across all eight seeds: it is stably
+sub-optimal, not random.
+
+\begin{table}[htbp]
+\centering
+\caption{Greedy return per individual seed (8 seeds). The bimodal distributions (one outlier
+in opposite directions for Full DQN and No replay) show why median and
+success rate are reported.}
+\label{tab:perseed}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccccc}
+\toprule
+ & s0 & s1 & s2 & s3 & s4 & s5 & s6 & s7\\
+\midrule
+\multicolumn{9}{l}{\emph{Static}}\\
+Full DQN      & $+77$ & $\mathbf{-176}$ & $+75$ & $+69$ & $+66$ & $+71$ & $+73$ & $+68$\\
+No target net & $+44$ & $+44$ & $+44$ & $+44$ & $+44$ & $+44$ & $+44$ & $+44$\\
+No replay     & $-150$ & $-150$ & $-151$ & $-150$ & $-151$ & $-154$ & $\mathbf{+71}$ & $-150$\\
+Vanilla NN-Q  & $-150$ & $-150$ & $-150$ & $-151$ & $-150$ & $-151$ & $-150$ & $-150$\\
+\midrule
+\multicolumn{9}{l}{\emph{Blooming}}\\
+Full DQN      & $+67$ & $+75$ & $+71$ & $+76$ & $+67$ & $+71$ & $+70$ & $+74$\\
+No target net & $+44$ & $+44$ & $+44$ & $+44$ & $+44$ & $+44$ & $+44$ & $+44$\\
+No replay     & $-150$ & $-150$ & $-150$ & $-154$ & $-151$ & $-150$ & $-150$ & $-152$\\
+Vanilla NN-Q  & $-152$ & $-150$ & $\mathbf{-177}$ & $-151$ & $-150$ & $-151$ & $-152$ & $-153$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Three behaviours, separated by the diagnostic.}
+The joint diagnostic of $\lVert\theta\rVert$ and q-spread separates \emph{three} regimes:
+\emph{(a)} Full DQN solves with well-scaled values (q-spread $\sim\!15$); \emph{(b)} No
+target net \emph{solves} but with the values \emph{diverging} by six orders of magnitude
+(q-spread $\sim\!3\times10^6$) --- it violates \emph{(iv)} but the \emph{argmax} policy survives;
+\emph{(c)} No replay \emph{fails}, but with values of normal magnitude (q-spread
+$\sim\!10$) --- it violates \emph{(ii)} and converges to a \emph{wrong} fixed point, not to a
+constant function. The most instructive fact is \emph{(b)}: \emph{value divergence and
+policy failure are separable}. The q-spread $\sim\!10^6$ of No target net is
+moreover direct evidence of the $\max$ \emph{overestimation bias} ($\mathbb{E}[\max Q]>
+\max\mathbb{E}[Q]$) which, without a fixed target, self-reinforces --- the motivation for
+Double DQN.
+
+\paragraph{Replay determines success, target network optimality.}
+From this follows the central thesis, more precise than ``both are needed''. \textbf{Experience replay
+decides whether the goal is reached}: removing it --- and only it, at matched batch, reuse, and
+updates --- takes success from $7$--$8/8$ to $0$--$1/8$. The sparse structure of the
+reward matters (rare $+100$ bonus): replay fishes up the few winning transitions and propagates the
+value of the goal backward, whereas correlated samples alone stay anchored to the
+local region and find a fixed point disconnected from the goal. \textbf{The target network
+instead decides optimality and boundedness of the values}: without it, the agent still solves
+($8/8$) but sub-optimally ($+44$ vs $+70$). On \emph{our} task the target network is not
+necessary for base success, an outcome that downsizes the standard narrative.
+
+\section{Limitations and future work}
+We state the limitations that circumscribe the conclusions.
+\emph{(i) Specificity of the result on the target network.} ``Not necessary for
+success'' holds on \emph{this} task; on problems with a longer bootstrap or denser
+rewards the value divergence could compromise the policy too.
+\emph{(ii) Few seeds.} Eight seeds cleanly separate the configurations but are not enough
+for fine estimates of the tails.
+Natural developments: Double DQN (motivated by the q-spread $\sim\!10^6$) and state augmented with
+time to make the observation Markovian.
+
+\section{Conclusions}
+We empirically isolated, with a \emph{controlled} $2\times2$ ablation (matched batch,
+reuse, and number of updates), the contribution of the DQN's experience replay and target
+network, on the course environment and on an original non-stationary variant. The
+result is more precise than the usual ``both are needed'': \textbf{experience replay
+determines whether the problem is learnable} --- removing decorrelation alone makes
+success collapse from $7$--$8/8$ to $0$--$1/8$ --- while \textbf{the target network governs
+optimality and boundedness of the values}, not base success (without it, the agent
+still solves $8/8$ but sub-optimally and with values diverging by six orders of magnitude).
+The diagnostic shows that \emph{value divergence and policy failure are
+separable}.
+
+\paragraph{Reproducibility.}
+{\sloppy
+From \texttt{rlc} I reuse, unmodified, only the necessary course modules: the environment
+\texttt{RealisticMicrobeEnv}, \texttt{NormalizeObs}, and the training loop. My code is
+in \texttt{code/ablation}: the agent \texttt{DQNAgent} with the two ablation switches
+(\texttt{dqn.py}), the non-stationary environment (\texttt{blooming\_microbe.py}),
+and the orchestration (\texttt{ablation.py}). The script \texttt{run\_experiments.py} (in
+\texttt{code/results/scripts}) regenerates the results; the notebook
+\texttt{notebook.ipynb} verifies its reproducibility and regenerates the
+figures.\par}
+
+\begin{thebibliography}{9}
+\bibitem{cbnotes} N.~Cesa-Bianchi. \emph{Reinforcement Learning course notes}
+(Introduction; Finite horizon; Discounted MDP; Model-Free RL; Temporal Difference
+Algorithms), AY 2025--26.
+\bibitem{mmt} S.~Mannor, Y.~Mansour, A.~Tamar. \emph{Reinforcement Learning: Foundations}
+(book draft).
+\bibitem{sutton} R.~S.~Sutton, A.~G.~Barto. \emph{Reinforcement Learning: An
+Introduction}, 2nd ed., MIT Press, 2018.
+\bibitem{mnih} V.~Mnih et al. \emph{Human-level control through deep reinforcement
+learning}. Nature 518, 2015.
+\end{thebibliography}
+
+\end{document}
