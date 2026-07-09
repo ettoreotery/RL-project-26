@@ -1,4 +1,4 @@
-# Reinforcement Learning Project — Ettore Oteri
+# Reinforcement Learning Project Ettore Oteri
 
 DQN ablation study (track **VFA-3**): the role of *experience replay* and
 *target network* in stabilizing learning, on a course navigation environment
